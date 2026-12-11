@@ -1,0 +1,432 @@
+function ProductTree(inputs)
+    // levels[1] is the leaf level, levels[2] the next level, etc.
+
+    // we make sure that the length of the input is a power of 2
+    inputs := inputs cat [1 : i in [1..(2^Ceiling(Log(2,#inputs)) - #inputs)]];
+
+    levels := [ inputs ];
+
+    while #levels[#levels] gt 1 do
+        prev := levels[#levels];
+        next := [ prev[i] * prev[i+1] : i in [1..#prev by 2] ];
+        Append(~levels, next);
+    end while;
+
+    return Reverse(levels);
+end function;
+
+
+function ValueTree(alpha, n, product_tree)
+    levels := #product_tree;
+    value_tree := [[alpha]];
+    for l in [2..levels] do
+        current_level := [0 : i in [1..2^(l-1)]];
+        for j in [1..2^(l-1)] do
+            parent_value := value_tree[l-1][Ceiling(j/2)];
+            exponent_sibling := product_tree[l][j + (-1)^(j-1)];
+            current_level[j] := Modexp(parent_value, exponent_sibling, n);
+        end for;
+        Append(~value_tree, current_level);
+    end for;
+    return(value_tree);
+end function;
+
+
+function Bluestein(f, n, beta, K)  // computes f(beta^i) mod n for i = 0 up to K-1
+    // thanks to Claude
+
+    T := func< m | (m*(m-1)) div 2 >;   // triangular number, valid for negative m too
+
+    R := Integers(n);
+    P := Parent(f);
+    d := Degree(f);
+    c := Coefficients(f);
+    beta_inv := beta^(-1);
+
+    A := [ c[j+1] * beta^T(j) : j in [0..d] ];
+    Ahat := P!A;
+
+    Bcoeffs := [ beta_inv^((i*(i+1)) div 2) : i in [-d..K-1] ];
+    Bhat := P!Bcoeffs;
+
+    C := Ahat * Bhat;              // Magma's fast polynomial multiplication does the real work here
+    Cc := Coefficients(C);
+
+    values := [R|];
+    for k in [0..K-1] do
+        idx := k + d + 1;
+        Sk := (idx le #Cc) select Cc[idx] else R!0;
+        Append(~values, beta^(T(k)+k) * Sk);
+    end for;
+
+    return(values);
+end function;
+
+
+function GenerateBalancedInput(bits)
+    // creating a balanced integer n of about 2*bits bits that we will factor again afterwards with our method
+    while true do
+        p := Random(2^(bits-1), 2^bits);
+        if IsPrime(p) then
+            break;
+        end if;
+    end while;
+
+    while true do
+        q := Random(p+1, 2^bits);
+        if IsPrime(q) then
+            break;
+        end if;
+    end while;
+    return p,q;
+end function;
+
+
+function GenerateVeryBalancedInput(bits)
+    // creating a very balanced integer n of about 2*bits bits that we will factor again afterwards with our method
+    while true do
+        p := Random(2^(bits-1), 2^bits);
+        if IsPrime(p) then
+            break;
+        end if;
+    end while;
+
+    q := p + Round(p^(3/4));  // this way, |p-q| = p^(3/4) approx = n^(3/8) approx
+    while IsPrime(q) eq false do  // maybe should not hard code this difference, but it is only a proof of concept
+        q +:= 1;
+    end while;
+
+    return p,q;
+end function;
+
+
+function FindCoefficients(p,q)
+    // we search for a,b that work
+    // we cheat here by having p,q in the input
+
+    interval_start := Floor(Log(q)^(1/3)*q^(1/3));  // our interval I that will contain the m's
+    interval_end := 2*interval_start;  // one can tweak the size of this interval for better performance
+
+    // FOR NOW: we will only work with prime m
+    s := 2;
+    while true do  // we loop over the pairs (a,b), in ascending order of s = a+b
+        for a in [1..s-1] do
+            b := s - a;
+            if GCD(a,b) gt 1 then
+                continue;
+            end if;
+            sum := a*p - b*q;
+            factors := Factorization(sum);
+            for tuple in factors do
+                r := tuple[1];
+                if r ge interval_start and r le interval_end then  // then for this choice of a,b, there is a good m
+                    return a,b;
+                end if;
+            end for;
+        end for;
+        s +:= 1;
+    end while;
+end function;
+
+
+
+function MainFactorizationInner(p, q, a, b, interval_start, interval_end : optional_checks := false, verbose := true, very_balanced := false)
+    // returns true if p or q are found, false otherwise
+
+    n := p*q;
+
+    // Computing I and P
+    I := PrimesInInterval(interval_start, interval_end);  // only working with prime m for now
+    I2 := [i^2 : i in I];
+    product_tree := ProductTree(I2);
+    P2 := product_tree[1][1];
+    if optional_checks then
+        P2 eq &*I2;  //checks out
+    end if;
+
+    if verbose then
+        "Computing square roots";
+    end if;
+    roots := [];  // this will be list of tuples (m, c_m), where c_m^2 = 4abn mod m^2
+    for m in I do
+        R := Integers(m^2);
+        factors := [<m, 2>];
+        bool, c_m := IsSquare(R ! 4*a*b*n : Factorization := factors);  // we supply the factorization of m^2 to make it faster
+        if bool then
+            c_m := Integers() ! c_m;
+            Append(~roots, <m, c_m>);
+            Append(~roots, <m, m^2 - c_m>);
+        end if;
+    end for;
+
+    // finding an element alpha mod n of large order
+    // we cheat here a bit by taking random alphas until one works (almost always the first one works), instead of using the
+    // large order algorithm from the paper
+    // In theory, we could get stuck here if GCD(P2, (p-1)*(q-1)) is large
+    if verbose then
+        "Compute alpha";
+    end if;
+
+    if not very_balanced then
+        K := (a+b)*Ceiling(q^(1/3)/Log(q)^(2/3));  // the number of baby steps
+    else
+        K := (a+b)*Ceiling(q^(1/6)/Log(q)^(2/3));
+    end if;
+
+    alpha := Random(2,n-2);
+    alpha := Modexp(alpha, P2^(Ceiling(Log(I[1], n))), n);  // I[1] is the smallest prime in the interval, but much bigger than 2
+    while LCM(Order(GF(p) ! alpha), Order(GF(q) ! alpha)) le K do
+        alpha := Random(2,n-2);
+        alpha := Modexp(alpha, P2^(Ceiling(Log(I[1], n))), n);  // to make sure that GCD(ord_n(alpha), P) = 1
+    end while;
+
+    if verbose then
+        "Compute powers alpha^(P^2/m^2) mod n";
+    end if;
+    // we compute the powers alpha^(P^2/m^2) mod n
+    value_tree := ValueTree(alpha, n, product_tree);
+    powers := value_tree[#value_tree];
+
+    if optional_checks then
+        power_test := true;
+        for i in [1..#I] do
+            m := I[i];
+            exponent := P2 div m^2;
+            if powers[i] ne Modexp(alpha, exponent, n) then
+                power_test := false;
+                break;
+            end if;
+        end for;
+        power_test;
+    end if;
+
+    P<x> := PolynomialRing(Integers(n));
+    giant_steps := [];
+    j := 1;
+    for i in [1..#I] do
+        m := I[i];
+        power := powers[i];
+        while roots[j][1] eq m do  // we are joining the lists of powers and roots on the variable m
+            c_m := roots[j][2];
+            if not very_balanced then
+                l := 0;
+            else  // otherwise we move the search interval towards 2*Sqrt(n), because we know p+q is very close to that
+                l := Floor(Floor(2*Sqrt(n))/m^2) - 1;
+            end if;
+            exponent_extra_factor := a + b*n - c_m - l*m^2;
+            new_power := Modexp(power, exponent_extra_factor, n);
+            Append(~giant_steps, <new_power, m, c_m, l>);
+            j +:= 1;
+            if j gt #roots then
+                break;
+            end if;
+        end while;
+        if j gt #roots then
+            break;
+        end if;
+    end for;
+
+    beta := Modexp(powers[1], I[1]^2, n);  // beta = alpha^(P^2) mod n;
+    if optional_checks then
+        beta eq Modexp(alpha, P2, n);
+    end if;
+
+    if verbose then
+        "Number of baby steps and giant steps:", K, #giant_steps;  // much more baby_steps than giant_steps this way, partly because we only consider prime m
+
+        "Matching mod n";
+    end if;
+
+    // First, we determine whether there are any matches mod n, before we look for matches mod p and mod q.
+    // Otherwise, Bluestein is used, where the powers of beta are computed in a different way
+    baby_steps := [<1,0>];  // this list is only used for the matching mod n. The first entry is beta^0 = 1 mod n
+    beta2 := beta;
+    for k in [1..K] do
+        Append(~baby_steps, <beta2, k>);
+        beta2 := beta2*beta mod n;
+    end for;
+
+    // sorting the two lists on the first coordinate (the number mod n)
+    Sort(~baby_steps);
+    Sort(~giant_steps);
+
+    // finding the matches with a merge join
+    // we make use of the fact that for every giant step, there is at most one baby step that matches mod n
+    i := 1;
+    j := 1;
+    giant_steps_indices := [1 : index in [1..#giant_steps]];  // entry will be made 0 if we discard it
+    while i le #giant_steps and j le #baby_steps do
+        if giant_steps[i][1] lt baby_steps[j][1] then
+            i +:= 1;
+        elif giant_steps[i][1] gt baby_steps[j][1] then
+            j +:= 1;
+        else  // then giant_steps[i][1] eq baby_steps[j][1], and baby_steps[j] is the unique match for this key
+            key := giant_steps[i][1];
+            k := baby_steps[j][2];
+            while i le #giant_steps and giant_steps[i][1] eq key do
+                m := giant_steps[i][2];
+                c_m := giant_steps[i][3];
+                l := giant_steps[i][4];
+                if a*p + b*q eq c_m + (k+l)*m^2 then  // then the factorization of n is found, but this equality is not guaranteed
+                    if verbose then
+                        "Mod n match found";
+                    end if;
+                    return(true);
+                end if;
+                giant_steps_indices[i] := 0;  // we need to skip these giant steps in the Bluestein step
+                i +:= 1;
+            end while;
+            j +:= 1; // baby_steps[j] can't match anything else since it's unique
+        end if;
+    end while;
+
+    if not very_balanced then  // we have a = b = 1 in the very balanced case, so a match mod n would have been found already
+        if verbose then
+            "Creating f";
+        end if;
+
+        // we only want to do Bluestein on the giant steps that did not have any matches mod n with a baby step
+        giant_steps := [giant_steps[i] : i in [1..#giant_steps] | giant_steps_indices[i] eq 1];
+
+        giant_steps_linear_terms := [];
+        for i in [1..#giant_steps] do
+            new_power := giant_steps[i][1];
+            Append(~giant_steps_linear_terms, x - new_power);
+        end for;
+
+        polynomial_product_tree := ProductTree(giant_steps_linear_terms);  // we can make use of the same function here, which is nice
+        f := polynomial_product_tree[1][1];
+
+        if verbose then
+            "Running Bluestein";
+        end if;
+        evaluations := Bluestein(f, n, Integers(n) ! beta, K+1);
+
+        if verbose then
+            "Extracting mod p or mod q matches";
+        end if;
+        // the matches we find now can't hold mod n, otherwise we would have found them already
+        for i in [1..#evaluations] do
+            d := GCD(Integers() ! evaluations[i], n);
+            if d gt 1 then  // then we know which baby step to consider
+                k := i-1;  // this is because evaluations[1] corresponds to k = 0
+                baby := Modexp(beta, k, n);
+                for tuple in giant_steps do
+                    giant := tuple[1];
+                    d2 := GCD(baby-giant, n);
+                    if d2 gt 1 then  // then a proper factor of n is found
+                        if verbose then
+                            "Mod p or mod q match found";
+                        end if;
+                        if optional_checks then
+                            m := tuple[2];
+                            c_m := tuple[3];
+                            l := tuple[4];
+                            a*p + b*q eq c_m + (k+l)*m^2;
+                        end if;
+                        return(true);
+                    end if;
+                end for;
+            end if;
+        end for;
+    end if;
+
+    if verbose then
+        "No factor found for a =", a, "and b =", b;
+        "";
+    end if;
+
+    return(false);  // only returns false if no factor is found for the choice of a,b
+
+end function;
+
+
+function MainFactorizationOuter(p, q : optional_checks := false, verbose := true, very_balanced := false, cheat_a_b := false)
+    // returns true if p or q are found, false otherwise
+    // p,q are not used in the factorization, except for getting a good approximation q0, by taking q0 = q
+
+    n := p*q;
+
+    if not very_balanced then
+        interval_start := Floor(Log(q)^(1/3)*q^(1/3));  // our interval I that will contain the m's
+        // by taking interval_start a bit larger than q^(1/3), we seem to get better balanced lists
+        interval_end := 2*interval_start;  // we could tweak the size of this interval as well
+        // maybe more baby steps than giant steps is better, since it seems that the tree method is the bottleneck,
+        // which only depends on the number of giant steps
+    else
+        interval_start := Floor(Log(q)^(1/3)*q^(1/6));  // assuming |p-q| = p^(3/4) approx, then Lambda = p^(1/2) approx
+        interval_end := 2*interval_start;  // probably want to take this interval larger, because you only have one shot
+    end if;
+
+    if verbose then
+        "p,q:", p, q;
+        "interval:", interval_start, interval_end;
+    end if;
+
+    // Find a,b that work
+    // If cheat_a_b := true, then we cheat by directly looking for a,b that work by looking at the factors of a*p - b*q
+    // Otherwise, we loop over a,b as in the algorithm presented in the article
+    // We do assume that we have a approximation q_0 of q, by simply taking q_0 = q
+    // This information about q is not used in any other way
+    if very_balanced then  // then we only have one shot
+        a := 1;
+        b := 1;
+        if verbose then
+            "a,b:", a, b, Factorization(a*p - b*q);
+        end if;
+        factor := MainFactorizationInner(p, q, a, b, interval_start, interval_end : optional_checks := optional_checks, verbose := verbose, very_balanced := very_balanced);
+    elif cheat_a_b then
+        a,b := FindCoefficients(p,q);
+        if verbose then
+            "a,b:", a, b, Factorization(a*p - b*q);
+        end if;
+        factor := MainFactorizationInner(p, q, a, b, interval_start, interval_end : optional_checks := optional_checks, verbose := verbose, very_balanced := very_balanced);
+    else  // we loop over a,b until we factor n
+        s := 2;  // s = a + b
+        breaking := false;
+        while true do
+            for a in [1..s-1] do
+                b := s - a;
+                if GCD(a,b) gt 1 then
+                    continue;
+                end if;
+                if verbose then
+                    "a,b:", a, b, Factorization(a*p - b*q);
+                end if;
+                factor := MainFactorizationInner(p, q, a, b, interval_start, interval_end : optional_checks := optional_checks, verbose := verbose, very_balanced := very_balanced);
+                if factor then  // once we have factored n, we can stop looping over a,b
+                    breaking := true;
+                end if;
+                if breaking then
+                    break;
+                end if;
+            end for;
+            if breaking then
+                break;
+            end if;
+            s +:= 1;
+        end while;
+    end if;
+
+    return(factor);  // true if p,q are found, false otherwise
+
+end function;
+
+
+// Below are some sample inputs one could use for testing
+
+//bits := 45;  // 60 bits is fine if you cheat a,b, otherwise 45 bits is fine
+//p,q := GenerateBalancedInput(bits);
+//p := 711403127;  // use these p,q if you want a match mod n
+//q := 750827599;  // this will be the case because here a = b = 1 work, which makes a*p + b*q symmetric in p and q
+
+//MainFactorizationOuter(p,q);
+//MainFactorizationOuter(p,q : cheat_a_b := true);
+
+//p,q := GenerateVeryBalancedInput(bits);
+//p := 1057445742378420950657;  // use these p,q if you want large very balanced p,q that work
+//q := 1057451606373128957059;  // note that most very balanced (p,q) don't work, unless you make the interval bigger or allow for composite m
+//p := 1230127737264797931448286158623845407;  // or these bigger ones
+//q := 1230127738432851225191843270150384059;  // 120 bits is fine
+
+//MainFactorizationOuter(p,q : very_balanced := true);

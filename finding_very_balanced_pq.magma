@@ -1,0 +1,38 @@
+breaking := false;
+bits := 120;
+
+attempts := 0;
+while true do
+    attempts +:= 1;
+    while true do
+        p := Random(2^(bits-1), 2^bits);
+        if IsPrime(p : Proof := false) then
+            break;
+        end if;
+    end while;
+
+    q := p + Round(p^(3/4));  // this way, |p-q| = p^(3/4) approx = n^(3/8) approx
+    q := NextPrime(q : Proof := false);  // maybe should not hard code this difference, but ok
+
+    interval_start := Floor(Log(q)^(1/3)*q^(1/6));  // assuming |p-q| = p^(3/4) approx, then Lambda = p^(1/2) approx
+    interval_end := 2*interval_start;  // probably want to take this interval larger, because you only have one shot
+
+    sum := p-q;
+
+    factors := Factorization(sum);
+    for tuple in factors do
+        r := tuple[1];
+        if r ge interval_start and r le interval_end then  // then for this choice of a,b, there is a good m
+            p,q;
+            breaking := true;
+            break;
+        end if;
+    end for;
+
+    if breaking then
+        break;
+    end if;
+
+end while;
+
+"attempts needed:", attempts;

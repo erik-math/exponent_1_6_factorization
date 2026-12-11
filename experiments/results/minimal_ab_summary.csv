@@ -1,0 +1,6 @@
+bits_n,absolute_sample_bound_a_b,average_sample_bound_a_b,average_required_pairs_ab,expected_required_pairs_ab
+40,13,5.53,10.93,10
+80,19,7.77,21.84,20
+160,23,10.52,40.68,40
+200,28,12.18,54.81,50
+240,31,12.47,61.67,60

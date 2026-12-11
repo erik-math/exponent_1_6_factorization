@@ -1,0 +1,53 @@
+load "../main.magma";
+
+// Returns an associative array: bits -> <average, min, max> (seconds).
+TimeFunction := function(bitsizes : Trials := 5)
+    T := AssociativeArray(Integers());
+    for bits in bitsizes do
+        "bitsize:", bits;
+        times := [];
+        for i in [1..Trials] do
+            p,q := GenerateBalancedInput(bits);
+            t0 := Cputime();
+            _ := MainFactorizationOuter(p,q : verbose := false);
+            Append(~times, Cputime(t0));
+        end for;
+        T[bits] := <&+times / #times, Min(times), Max(times)>;
+        printf "done: %o bits\n", bits;   // progress line
+    end for;
+    return T;
+end function;
+
+// Prints the table to the screen.
+PrintTimingTable := procedure(T)
+    R := RealField(5);
+    printf "%-8o | %-14o | %-14o | %-14o\n", "bits", "avg (s)", "min (s)", "max (s)";
+    printf "%o\n", &cat["-" : i in [1..58]];
+    for n in Sort(Setseq(Keys(T))) do
+        r := T[n];
+        printf "%-8o | %-14o | %-14o | %-14o\n", n, R!r[1], R!r[2], R!r[3];
+    end for;
+end procedure;
+
+// Saves the table as a CSV file.
+SaveTimingCSV := procedure(T, filename)
+    F := Open(filename, "w");
+    fprintf F, "prime_bits,avg,min,max\n";
+    for n in Sort(Setseq(Keys(T))) do
+        r := T[n];
+        fprintf F, "%o,%o,%o,%o\n", n, r[1], r[2], r[3];
+    end for;
+    Flush(F);
+end procedure;
+
+
+// ============================ Usage ============================
+bitsizes := [30,35,40,45,50];  // note: n will have 2*bits number of bits
+
+T := TimeFunction(bitsizes : Trials := 100);
+
+PrintTimingTable(T);
+SaveTimingCSV(T, "results/timings.csv");
+
+// Single entries can be read directly from the table:
+//   T[50][1];   // average time at 50 bits
